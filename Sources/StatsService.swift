@@ -1,44 +1,32 @@
 import Foundation
 
 enum StatsService {
-    private static let logFile = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent(".claude-stats-widget.log")
-
-    private static let queryScript: String = {
+    /// The plugin cache keeps one directory per installed version and drops old
+    /// ones on update; a pinned version left the widget silently at zero.
+    private static var queryScript: String? {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        return "\(home)/.claude/plugins/cache/sderosiaux-claude-plugins/claude-warehouse/0.3.0/scripts/query.py"
-    }()
+        let base = "\(home)/.claude/plugins/cache/sderosiaux-claude-plugins/claude-warehouse"
+        let versions = (try? FileManager.default.contentsOfDirectory(atPath: base)) ?? []
+        return versions
+            .map { "\(base)/\($0)/scripts/query.py" }
+            .filter { FileManager.default.isExecutableFile(atPath: $0) }
+            .max { $0.compare($1, options: .numeric) == .orderedAscending }
+    }
 
     private static var cachedData: WidgetData?
 
-    private static func log(_ msg: String) {
-        let line = "\(Date()): \(msg)\n"
-        guard let data = line.data(using: .utf8) else { return }
-        if let fh = try? FileHandle(forWritingTo: logFile) {
-            fh.seekToEndOfFile()
-            fh.write(data)
-            fh.closeFile()
-        } else {
-            FileManager.default.createFile(atPath: logFile.path, contents: data)
-        }
-    }
-
     private static func runQuery(_ sql: String) -> String? {
-        let homeDir = FileManager.default.homeDirectoryForCurrentUser.path
+        guard let queryScript else {
+            AppLog.write("claude-warehouse query.py not found")
+            return nil
+        }
         let pid = ProcessInfo.processInfo.processIdentifier
         let rand = Int.random(in: 0...999_999)
         let tmpFile = FileManager.default.temporaryDirectory
             .appendingPathComponent("claude-stats-\(pid)-\(rand).txt")
 
         var env = ProcessInfo.processInfo.environment
-        let currentPath = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
-        let extraPaths = [
-            "\(homeDir)/.bun/bin",
-            "\(homeDir)/.local/bin",
-            "/opt/homebrew/bin",
-            "/usr/local/bin",
-        ]
-        env["PATH"] = extraPaths.joined(separator: ":") + ":\(currentPath)"
+        env["PATH"] = ToolPath.searchPath.joined(separator: ":")
 
         let process = Process()
         process.environment = env
@@ -54,7 +42,7 @@ enum StatsService {
             try? FileManager.default.removeItem(at: tmpFile)
             return String(data: data, encoding: .utf8)
         } catch {
-            log("query error: \(error)")
+            AppLog.write("query error: \(error)")
             try? FileManager.default.removeItem(at: tmpFile)
             return nil
         }
@@ -74,11 +62,11 @@ enum StatsService {
         }
     }
 
-    private static func fetchTodayStats() -> (sessions: Int, tokens: Int) {
+    private static func fetchStats(_ range: TimeRange) -> (sessions: Int, tokens: Int) {
         let sql = """
             SELECT COUNT(*) as sessions, \
             COALESCE(SUM(total_input_tokens + total_output_tokens), 0) as tokens \
-            FROM sessions WHERE created_at >= current_date
+            FROM sessions WHERE \(range.sqlFilter)
             """
         guard let output = runQuery(sql) else { return (0, 0) }
         let rows = parseRows(output)
@@ -86,54 +74,33 @@ enum StatsService {
         return (Int(row[0]) ?? 0, Int(row[1]) ?? 0)
     }
 
-    private static func fetchWeekStats() -> (sessions: Int, tokens: Int) {
+    private static func fetchTopProjects(_ range: TimeRange) -> [ProjectStats] {
         let sql = """
-            SELECT COUNT(*) as sessions, \
-            COALESCE(SUM(total_input_tokens + total_output_tokens), 0) as tokens \
-            FROM sessions WHERE created_at >= current_date - INTERVAL '7 days'
-            """
-        guard let output = runQuery(sql) else { return (0, 0) }
-        let rows = parseRows(output)
-        guard let row = rows.first, row.count >= 2 else { return (0, 0) }
-        return (Int(row[0]) ?? 0, Int(row[1]) ?? 0)
-    }
-
-    private static func fetchTopProjects() -> [ProjectStats] {
-        let sql = """
-            SELECT project_name, COUNT(*) as sessions, \
+            SELECT CASE WHEN cwd = '/' THEN '(root)' \
+            WHEN cwd LIKE '%/sderosiaux' THEN '~' \
+            ELSE regexp_extract(cwd, '[^/]+$') END as project, \
+            COUNT(*) as sessions, \
             SUM(total_input_tokens + total_output_tokens) as tokens \
-            FROM sessions WHERE created_at >= current_date - INTERVAL '7 days' \
-            GROUP BY 1 ORDER BY sessions DESC LIMIT 5
+            FROM sessions WHERE \(range.sqlFilter) \
+            GROUP BY 1 ORDER BY sessions DESC LIMIT 10
             """
         guard let output = runQuery(sql) else { return [] }
-
-        let lines = output.components(separatedBy: "\n")
-            .filter { !$0.isEmpty }
-        guard lines.count >= 2 else { return [] }
-
-        let dataLines = Array(lines.dropFirst(2))
-        return dataLines.compactMap { line in
-            // Project names can contain spaces from truncation, so parse from the right
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            guard !trimmed.isEmpty else { return nil }
-
-            // Split by two or more spaces to separate columns
-            let parts = splitColumns(trimmed)
-            guard parts.count >= 3 else { return nil }
-
-            let tokens = Int(parts[parts.count - 1]) ?? 0
-            let sessions = Int(parts[parts.count - 2]) ?? 0
-            let name = parts.dropLast(2).joined(separator: " ")
-
-            return ProjectStats(projectName: name, sessionCount: sessions, totalTokens: tokens)
+        let rows = parseRows(output)
+        return rows.compactMap { row in
+            guard row.count >= 3 else { return nil }
+            return ProjectStats(
+                projectName: row[0],
+                sessionCount: Int(row[1]) ?? 0,
+                totalTokens: Int(row[2]) ?? 0
+            )
         }
     }
 
-    private static func fetchDailyHistory() -> [DailyStats] {
+    private static func fetchDailyHistory(_ range: TimeRange) -> [DailyStats] {
         let sql = """
             SELECT CAST(created_at AS DATE) as day, COUNT(*) as sessions, \
             SUM(total_input_tokens + total_output_tokens) as tokens \
-            FROM sessions WHERE created_at >= current_date - INTERVAL '7 days' \
+            FROM sessions WHERE \(range.sqlFilter) \
             GROUP BY 1 ORDER BY 1
             """
         guard let output = runQuery(sql) else { return [] }
@@ -148,32 +115,6 @@ enum StatsService {
         }
     }
 
-    private static func splitColumns(_ line: String) -> [String] {
-        // Split on 2+ whitespace characters to handle column separation
-        var parts: [String] = []
-        var current = ""
-        var spaceCount = 0
-
-        for ch in line {
-            if ch == " " {
-                spaceCount += 1
-            } else {
-                if spaceCount >= 2 && !current.isEmpty {
-                    parts.append(current.trimmingCharacters(in: .whitespaces))
-                    current = ""
-                } else if spaceCount > 0 {
-                    current += String(repeating: " ", count: spaceCount)
-                }
-                spaceCount = 0
-                current.append(ch)
-            }
-        }
-        if !current.isEmpty {
-            parts.append(current.trimmingCharacters(in: .whitespaces))
-        }
-        return parts
-    }
-
     private static func computeFocusScore(_ projects: [ProjectStats]) -> Double {
         let totalSessions = projects.reduce(0) { $0 + $1.sessionCount }
         guard totalSessions > 0 else { return 0.0 }
@@ -186,28 +127,24 @@ enum StatsService {
         return hhi
     }
 
-    static func fetchAll() -> WidgetData {
-        log("fetch started")
+    static func fetchAll(range: TimeRange) -> WidgetData {
+        AppLog.write("fetch started range=\(range.rawValue)")
 
-        let today = fetchTodayStats()
-        let week = fetchWeekStats()
-        let projects = fetchTopProjects()
-        let daily = fetchDailyHistory()
+        let stats = fetchStats(range)
+        let projects = fetchTopProjects(range)
+        let daily = range == .today ? [] : fetchDailyHistory(range)
         let focus = computeFocusScore(projects)
 
         let data = WidgetData(
-            todaySessions: today.sessions,
-            todayTokens: today.tokens,
-            todayCost: Double(today.tokens) * 0.000015,
-            weekSessions: week.sessions,
-            weekTokens: week.tokens,
-            weekCost: Double(week.tokens) * 0.000015,
+            sessions: stats.sessions,
+            tokens: stats.tokens,
+            cost: Double(stats.tokens) * 0.000015,
             topProjects: projects,
             dailyHistory: daily,
             focusScore: focus
         )
 
-        log("fetch done: today=\(today.sessions)s/\(today.tokens)t week=\(week.sessions)s")
+        AppLog.write("fetch done: \(stats.sessions) sessions, \(stats.tokens) tokens")
         cachedData = data
         return data
     }

@@ -1,20 +1,24 @@
 import SwiftUI
 
 struct WidgetView: View {
-    let store: StatsStore
+    @Bindable var store: StatsStore
     let timer = Timer.publish(every: 300, on: .main, in: .common).autoconnect()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             headerSection
+            rangePicker
             Divider()
             contentSection
+            Divider()
+            AntigravityQuotaSection(personal: store.personalQuota, work: store.workQuota)
             ResizeHandle()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task { await store.refresh() }
+        .task { await store.refreshQuota() }
         .onReceive(timer) { _ in
-            Task { await store.refresh() }
+            refreshAll()
         }
     }
 
@@ -35,10 +39,21 @@ struct WidgetView: View {
         .padding(.vertical, 10)
     }
 
+    private var rangePicker: some View {
+        Picker("Range", selection: $store.selectedRange) {
+            ForEach(TimeRange.allCases, id: \.self) { range in
+                Text(range.rawValue).tag(range)
+            }
+        }
+        .pickerStyle(.segmented)
+        .padding(.horizontal, 12)
+        .padding(.bottom, 6)
+    }
+
     private var headerMenu: some View {
         Menu {
             Button("Refresh") {
-                Task { await store.refresh() }
+                refreshAll()
             }
             Divider()
             Button("Quit") {
@@ -53,18 +68,23 @@ struct WidgetView: View {
         .menuIndicator(.hidden)
     }
 
+    private func refreshAll() {
+        Task { await store.refresh() }
+        Task { await store.refreshQuota() }
+    }
+
     @ViewBuilder
     private var contentSection: some View {
         if let data = store.data {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
-                    todaySection(data)
-                    Divider().padding(.horizontal, 12)
-                    weekSection(data)
+                    statsSection(data)
                     Divider().padding(.horizontal, 12)
                     projectsSection(data)
-                    Divider().padding(.horizontal, 12)
-                    sparklineSection(data)
+                    if !data.dailyHistory.isEmpty {
+                        Divider().padding(.horizontal, 12)
+                        sparklineSection(data)
+                    }
                     Divider().padding(.horizontal, 12)
                     focusSection(data)
                 }
@@ -79,30 +99,11 @@ struct WidgetView: View {
         }
     }
 
-    private func todaySection(_ data: WidgetData) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("Today")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-            HStack(spacing: 16) {
-                statCell(label: "Sessions", value: "\(data.todaySessions)")
-                statCell(label: "Tokens", value: formatTokens(data.todayTokens))
-                statCell(label: "Cost", value: formatCost(data.todayCost))
-            }
-        }
-        .padding(.horizontal, 12)
-    }
-
-    private func weekSection(_ data: WidgetData) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("This Week")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-            HStack(spacing: 16) {
-                statCell(label: "Sessions", value: "\(data.weekSessions)")
-                statCell(label: "Tokens", value: formatTokens(data.weekTokens))
-                statCell(label: "Cost", value: formatCost(data.weekCost))
-            }
+    private func statsSection(_ data: WidgetData) -> some View {
+        HStack(spacing: 16) {
+            statCell(label: "Sessions", value: "\(data.sessions)")
+            statCell(label: "Tokens", value: formatTokens(data.tokens))
+            statCell(label: "Cost", value: formatCost(data.cost))
         }
         .padding(.horizontal, 12)
     }
@@ -120,10 +121,6 @@ struct WidgetView: View {
 
     private func projectsSection(_ data: WidgetData) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text("Top Projects")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 12)
             let maxSessions = data.topProjects.map(\.sessionCount).max() ?? 1
             ForEach(data.topProjects) { project in
                 ProjectRow(project: project, maxSessions: maxSessions)
@@ -133,7 +130,7 @@ struct WidgetView: View {
 
     private func sparklineSection(_ data: WidgetData) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("7-Day Activity")
+            Text("Daily Activity")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
             let maxTokens = data.dailyHistory.map(\.totalTokens).max() ?? 1

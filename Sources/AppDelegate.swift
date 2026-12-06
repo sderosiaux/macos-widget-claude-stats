@@ -29,14 +29,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         ])
 
         window = ResizableWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 320, height: 380),
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 620),
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
         )
         window.contentView = visualEffect
         window.minSize = NSSize(width: 260, height: 200)
-        window.maxSize = NSSize(width: 500, height: 800)
+        window.maxSize = NSSize(width: 500, height: 1000)
         window.acceptsMouseMovedEvents = true
         window.isOpaque = false
         window.backgroundColor = .clear

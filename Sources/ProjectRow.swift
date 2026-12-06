@@ -12,7 +12,7 @@ struct ProjectRow: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer()
-                Text("\(project.sessionCount)s")
+                Text("\(project.sessionCount) sessions")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
